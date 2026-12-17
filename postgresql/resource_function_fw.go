@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -178,7 +177,7 @@ func (r *functionResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 						},
 					},
 				},
-				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
+				PlanModifiers: []planmodifier.List{functionArgsRequireReplace{}},
 			},
 		},
 	}
@@ -666,4 +665,55 @@ func (r *functionResource) Delete(ctx context.Context, req resource.DeleteReques
 // populated by Read.
 func (r *functionResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+}
+
+// functionArgsRequireReplace treats "" and null name/default as equal, as SDKv2 state stores unset fields as "".
+type functionArgsRequireReplace struct{}
+
+func (m functionArgsRequireReplace) Description(_ context.Context) string {
+	return "Requires replacement when the function arguments change; an empty name or default equals an unset one."
+}
+
+func (m functionArgsRequireReplace) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m functionArgsRequireReplace) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || req.PlanValue.Equal(req.StateValue) {
+		return
+	}
+	if req.PlanValue.IsUnknown() || req.StateValue.IsUnknown() {
+		resp.RequiresReplace = true
+		return
+	}
+
+	var plan, state []functionArgModel
+	resp.Diagnostics.Append(req.PlanValue.ElementsAs(ctx, &plan, false)...)
+	resp.Diagnostics.Append(req.StateValue.ElementsAs(ctx, &state, false)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.RequiresReplace = !functionArgsEquivalent(plan, state)
+}
+
+func functionArgsEquivalent(a, b []functionArgModel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].Type.Equal(b[i].Type) ||
+			!a[i].Mode.Equal(b[i].Mode) ||
+			!emptyStringAsNull(a[i].Name).Equal(emptyStringAsNull(b[i].Name)) ||
+			!emptyStringAsNull(a[i].Default).Equal(emptyStringAsNull(b[i].Default)) {
+			return false
+		}
+	}
+	return true
+}
+
+func emptyStringAsNull(v types.String) types.String {
+	if !v.IsUnknown() && v.ValueString() == "" {
+		return types.StringNull()
+	}
+	return v
 }

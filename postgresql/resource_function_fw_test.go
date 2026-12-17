@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -307,4 +308,138 @@ func checkFunctionExistsFW(txn *sql.Tx, signature string) (bool, error) {
 	}
 
 	return _rez, nil
+}
+
+func TestFunctionArgsEquivalent(t *testing.T) {
+	arg := func(name, mode, def types.String) functionArgModel {
+		return functionArgModel{Type: types.StringValue("text"), Name: name, Mode: mode, Default: def}
+	}
+	in := types.StringValue("IN")
+	null := types.StringNull()
+	empty := types.StringValue("")
+
+	cases := []struct {
+		name string
+		a, b []functionArgModel
+		want bool
+	}{
+		{"identical", []functionArgModel{arg(types.StringValue("x"), in, null)}, []functionArgModel{arg(types.StringValue("x"), in, null)}, true},
+		{"empty default vs null", []functionArgModel{arg(types.StringValue("x"), in, null)}, []functionArgModel{arg(types.StringValue("x"), in, empty)}, true},
+		{"empty name vs null", []functionArgModel{arg(null, in, null)}, []functionArgModel{arg(empty, in, empty)}, true},
+		{"default changed", []functionArgModel{arg(types.StringValue("x"), in, types.StringValue("1"))}, []functionArgModel{arg(types.StringValue("x"), in, empty)}, false},
+		{"name changed", []functionArgModel{arg(types.StringValue("x"), in, null)}, []functionArgModel{arg(types.StringValue("y"), in, null)}, false},
+		{"mode changed", []functionArgModel{arg(null, in, null)}, []functionArgModel{arg(null, types.StringValue("OUT"), null)}, false},
+		{"unknown default", []functionArgModel{arg(null, in, types.StringUnknown())}, []functionArgModel{arg(null, in, empty)}, false},
+		{"arg added", []functionArgModel{arg(null, in, null)}, []functionArgModel{arg(null, in, null), arg(null, in, null)}, false},
+	}
+	for _, c := range cases {
+		if got := functionArgsEquivalent(c.a, c.b); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAccFunctionFW_MigrateFromSDKv2(t *testing.T) {
+	config := `
+resource "postgresql_function" "migrated" {
+    name = "migrated"
+    returns = "SETOF json"
+    language = "plpgsql"
+    arg {
+        name = "l_query"
+        type = "text"
+    }
+    arg {
+        name = "explain"
+        type = "json"
+        mode = "OUT"
+    }
+    body = <<-EOF
+        BEGIN
+            RETURN QUERY SELECT to_json(l_query);
+        END;
+    EOF
+}
+`
+	var oid int64
+
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featureFunction)
+		},
+		CheckDestroy: testAccCheckFunctionFWDestroy,
+		Steps: []resource.TestStep{
+			{
+				ExternalProviders: map[string]resource.ExternalProvider{
+					"postgresql": {Source: "cyrilgdn/postgresql", VersionConstraint: "1.27.0"},
+				},
+				Config: config,
+				Check:  testAccFunctionFWOid("migrated", &oid, false),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   config,
+				Check:                    testAccFunctionFWOid("migrated", &oid, true),
+			},
+			{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Config:                   config,
+				PlanOnly:                 true,
+			},
+		},
+	})
+}
+
+func TestAccFunctionFW_EmptyArgDefault(t *testing.T) {
+	config := `
+resource "postgresql_function" "empty_default" {
+    name = "empty_default"
+    returns = "integer"
+    arg {
+        name = "a"
+        type = "integer"
+        default = ""
+    }
+    body = <<-EOF
+        BEGIN
+            RETURN a;
+        END;
+    EOF
+}
+`
+	resource.Test(t, resource.TestCase{
+		PreCheck: func() {
+			testAccPreCheck(t)
+			testCheckCompatibleVersion(t, featureFunction)
+		},
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckFunctionFWDestroy,
+		Steps: []resource.TestStep{
+			{Config: config},
+			{Config: config, PlanOnly: true},
+		},
+	})
+}
+
+// testAccFunctionFWOid records the function's oid, or checks it is unchanged.
+func testAccFunctionFWOid(name string, oid *int64, compare bool) resource.TestCheckFunc {
+	return func(_ *terraform.State) error {
+		client := testAccProvider.Meta().(*Client)
+		txn, err := startTransaction(client, "")
+		if err != nil {
+			return err
+		}
+		defer deferredRollback(txn)
+
+		var got int64
+		if err := txn.QueryRow("SELECT oid FROM pg_proc WHERE proname = $1", name).Scan(&got); err != nil {
+			return fmt.Errorf("could not read oid of %s: %w", name, err)
+		}
+		if compare && got != *oid {
+			return fmt.Errorf("function %s was recreated: oid %d, want %d", name, got, *oid)
+		}
+		*oid = got
+		return nil
+	}
 }
