@@ -26,6 +26,7 @@ package postgresql
 // format. Set TF_LOG=DEBUG to see the tunnel's debug logging.
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -34,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -76,6 +78,7 @@ type SSMTunnel struct {
 	cfg        SSMTunnelConfig
 	instanceID string
 	ssmClient  *ssm.Client
+	ec2Client  ec2DescribeInstancesAPI // nil when the bastion id is explicit
 	listener   net.Listener
 	localHost  string
 	localPort  int
@@ -84,6 +87,7 @@ type SSMTunnel struct {
 	session   *smux.Session   // shared; nil until first use / after a failure
 	dc        *ssmDataChannel // data channel backing session
 	sessionID string
+	connected bool // a session has been established before
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -156,9 +160,11 @@ func startSSMTunnel(ctx context.Context, cfg SSMTunnelConfig) (*SSMTunnel, error
 		return nil, fmt.Errorf("ssm tunnel: loading AWS config: %w", err)
 	}
 
+	var ec2Client ec2DescribeInstancesAPI
 	instanceID := cfg.InstanceID
 	if instanceID == "" {
-		instanceID, err = discoverBastion(ctx, ec2.NewFromConfig(awscfg), cfg)
+		ec2Client = ec2.NewFromConfig(awscfg)
+		instanceID, err = discoverBastion(ctx, ec2Client, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("ssm tunnel: discovering bastion: %w", err)
 		}
@@ -175,6 +181,7 @@ func startSSMTunnel(ctx context.Context, cfg SSMTunnelConfig) (*SSMTunnel, error
 		cfg:        cfg,
 		instanceID: instanceID,
 		ssmClient:  ssm.NewFromConfig(awscfg),
+		ec2Client:  ec2Client,
 		listener:   listener,
 		localHost:  "127.0.0.1",
 		localPort:  addr.Port,
@@ -256,6 +263,15 @@ func (t *SSMTunnel) establishLocked() error {
 	t.teardownLocked()
 
 	ctx := context.Background()
+	if t.connected && t.ec2Client != nil {
+		// The bastion may have been replaced since the last session.
+		if ids, err := discoverBastionIDs(ctx, t.ec2Client, t.cfg); err != nil {
+			log.Printf("[WARN] ssm tunnel: rediscovering bastion: %v", err)
+		} else if id := pickBastion(ids, t.instanceID); id != t.instanceID {
+			log.Printf("[INFO] ssm tunnel: bastion changed from %s to %s", t.instanceID, id)
+			t.instanceID = id
+		}
+	}
 	out, err := t.ssmClient.StartSession(ctx, &ssm.StartSessionInput{
 		Target:       aws.String(t.instanceID),
 		DocumentName: aws.String("AWS-StartPortForwardingSessionToRemoteHost"),
@@ -276,14 +292,7 @@ func (t *SSMTunnel) establishLocked() error {
 	}
 
 	pr, pw := io.Pipe()
-	dc := &ssmDataChannel{
-		ws:            ws,
-		token:         aws.ToString(out.TokenValue),
-		handshakeDone: make(chan struct{}),
-		pr:            pr,
-		pw:            pw,
-		dead:          make(chan struct{}),
-	}
+	dc := newSSMDataChannel(ws, aws.ToString(out.TokenValue), pr, pw)
 	if err := dc.open(); err != nil {
 		_ = dc.close()
 		t.terminate(sessionID)
@@ -305,6 +314,7 @@ func (t *SSMTunnel) establishLocked() error {
 	t.session = session
 	t.dc = dc
 	t.sessionID = sessionID
+	t.connected = true
 	log.Printf("[INFO] ssm tunnel: established session %s (multiplexing connections)", sessionID)
 	return nil
 }
@@ -369,9 +379,25 @@ func loadSSMAWSConfig(ctx context.Context, region, profile, roleARN, accessKey, 
 	return awscfg, nil
 }
 
-// discoverBastion finds a single running EC2 instance matching the configured
-// Name / tag filters.
-func discoverBastion(ctx context.Context, client *ec2.Client, cfg SSMTunnelConfig) (string, error) {
+type ec2DescribeInstancesAPI interface {
+	DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
+}
+
+// discoverBastion finds a running EC2 instance matching the configured
+// Name / tag filters, using the first when several match.
+func discoverBastion(ctx context.Context, client ec2DescribeInstancesAPI, cfg SSMTunnelConfig) (string, error) {
+	ids, err := discoverBastionIDs(ctx, client, cfg)
+	if err != nil {
+		return "", err
+	}
+	if len(ids) > 1 {
+		log.Printf("[WARN] ssm tunnel: %d instances matched discovery filters, using %s", len(ids), ids[0])
+	}
+	return ids[0], nil
+}
+
+// discoverBastionIDs lists the running instances matching the discovery filters.
+func discoverBastionIDs(ctx context.Context, client ec2DescribeInstancesAPI, cfg SSMTunnelConfig) ([]string, error) {
 	filters := []ec2types.Filter{
 		{Name: aws.String("instance-state-name"), Values: []string{"running"}},
 	}
@@ -388,12 +414,12 @@ func discoverBastion(ctx context.Context, client *ec2.Client, cfg SSMTunnelConfi
 		})
 	}
 	if len(filters) == 1 {
-		return "", fmt.Errorf("no discovery filter set: provide aws_ssm_instance_id, aws_ssm_instance_name, or aws_ssm_instance_tags")
+		return nil, fmt.Errorf("no discovery filter set: provide aws_ssm_instance_id, aws_ssm_instance_name, or aws_ssm_instance_tags")
 	}
 
 	out, err := client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{Filters: filters})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var ids []string
 	for _, r := range out.Reservations {
@@ -401,15 +427,21 @@ func discoverBastion(ctx context.Context, client *ec2.Client, cfg SSMTunnelConfi
 			ids = append(ids, aws.ToString(inst.InstanceId))
 		}
 	}
-	switch len(ids) {
-	case 0:
-		return "", fmt.Errorf("no running instance matched the discovery filters")
-	case 1:
-		return ids[0], nil
-	default:
-		log.Printf("[WARN] ssm tunnel: %d instances matched discovery filters, using %s", len(ids), ids[0])
-		return ids[0], nil
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("no running instance matched the discovery filters")
 	}
+	return ids, nil
+}
+
+// pickBastion keeps the current instance while it still matches, so a healthy
+// bastion is not swapped needlessly; otherwise it takes the first match.
+func pickBastion(ids []string, current string) string {
+	for _, id := range ids {
+		if id == current {
+			return current
+		}
+	}
+	return ids[0]
 }
 
 // ---------------------------------------------------------------------------
@@ -543,11 +575,24 @@ func deserializeAgentMessage(buf []byte) (*agentMessage, error) {
 type ssmDataChannel struct {
 	ws    *websocket.Conn
 	token string
+	write func([]byte) error // sends one binary frame; ws by default
 
 	writeMu sync.Mutex
 	seq     int64 // next outbound (client->agent) input_stream_data sequence
 
-	expectedSeq int64 // next expected inbound (agent->client) output_stream_data sequence
+	expectedSeq int64                   // next expected inbound (agent->client) output_stream_data sequence
+	incoming    map[int64]*agentMessage // inbound messages that arrived ahead of expectedSeq
+	incomingCap int
+
+	// Outbound input_stream_data awaiting the agent's acknowledgement, oldest
+	// first, resent on timeout as the session-manager-plugin does.
+	outMu          sync.Mutex
+	outgoing       *list.List // of *pendingMessage
+	outgoingCap    int
+	rtt, rttVar    float64 // nanoseconds
+	rto            time.Duration
+	resendInterval time.Duration
+	resendMax      int
 
 	handshakeDone chan struct{}
 	handshakeOnce sync.Once
@@ -560,6 +605,48 @@ type ssmDataChannel struct {
 	dead      chan struct{} // closed when readLoop exits
 	deadErr   error         // why readLoop exited (read after dead is closed)
 	closeOnce sync.Once
+	stop      chan struct{} // closed by close; stops the resend loop
+}
+
+type pendingMessage struct {
+	seq      int64
+	raw      []byte
+	sentAt   time.Time
+	attempts int
+}
+
+// Retransmission settings, matching the session-manager-plugin.
+const (
+	ssmMessageBufferCap     = 10000
+	ssmDefaultRTT           = 100 * time.Millisecond
+	ssmDefaultRTO           = 200 * time.Millisecond
+	ssmMaxRTO               = 1 * time.Second
+	ssmClockGranularity     = 10 * time.Millisecond
+	ssmResendInterval       = 100 * time.Millisecond
+	ssmResendMaxAttempts    = 3000 // about 5 minutes
+	ssmRTTGain, ssmRTTVGain = 1.0 / 8.0, 1.0 / 4.0
+)
+
+func newSSMDataChannel(ws *websocket.Conn, token string, pr *io.PipeReader, pw *io.PipeWriter) *ssmDataChannel {
+	dc := &ssmDataChannel{
+		ws:             ws,
+		token:          token,
+		handshakeDone:  make(chan struct{}),
+		pr:             pr,
+		pw:             pw,
+		dead:           make(chan struct{}),
+		stop:           make(chan struct{}),
+		incoming:       map[int64]*agentMessage{},
+		incomingCap:    ssmMessageBufferCap,
+		outgoing:       list.New(),
+		outgoingCap:    ssmMessageBufferCap,
+		rtt:            float64(ssmDefaultRTT),
+		rto:            ssmDefaultRTO,
+		resendInterval: ssmResendInterval,
+		resendMax:      ssmResendMaxAttempts,
+	}
+	dc.write = func(b []byte) error { return dc.ws.WriteMessage(websocket.BinaryMessage, b) }
+	return dc
 }
 
 // dataChannelRWC adapts the SSM data channel to an io.ReadWriteCloser so an smux
@@ -609,6 +696,7 @@ func (dc *ssmDataChannel) open() error {
 // keeps running and feeds smux frames to the shared session.
 func (dc *ssmDataChannel) start() error {
 	go dc.readLoop()
+	go dc.resendLoop()
 	select {
 	case <-dc.handshakeDone:
 		return nil
@@ -626,8 +714,13 @@ func (dc *ssmDataChannel) start() error {
 // read loop.
 func (dc *ssmDataChannel) close() error {
 	dc.closeOnce.Do(func() {
+		if dc.stop != nil {
+			close(dc.stop)
+		}
 		_ = dc.pw.Close()
-		_ = dc.ws.Close()
+		if dc.ws != nil {
+			_ = dc.ws.Close()
+		}
 	})
 	return nil
 }
@@ -651,43 +744,152 @@ func (dc *ssmDataChannel) readLoop() {
 			log.Printf("[WARN] ssm tunnel: dropping malformed message: %v", err)
 			continue
 		}
-
-		switch msg.MessageType {
-		case smOutputStreamData:
-			// Always acknowledge so the agent stops retransmitting this message.
-			dc.sendAcknowledge(msg)
-			// Deduplicate by sequence number. Under load the agent retransmits
-			// messages whose acks were delayed; processing a retransmit twice would
-			// feed duplicate bytes into smux and corrupt the multiplexed streams
-			// (manifesting as TLS errors on the database connections). Process each
-			// sequence exactly once, in order.
-			if msg.SequenceNumber != dc.expectedSeq {
-				continue
-			}
-			dc.expectedSeq++
-			switch msg.PayloadType {
-			case smPayloadTypeHandshakeRequest:
-				dc.sendHandshakeResponse(msg.Payload)
-			case smPayloadTypeHandshakeComplete:
-				dc.handshakeOnce.Do(func() { close(dc.handshakeDone) })
-			case smPayloadTypeOutput:
-				if _, werr := dc.pw.Write(msg.Payload); werr != nil {
-					exitErr = werr
-					return
-				}
-			case smPayloadTypeError:
-				log.Printf("[ERROR] ssm tunnel: agent reported error: %s", string(msg.Payload))
-			}
-		case smAcknowledge:
-			// Best-effort: we do not retransmit, so acks are informational.
-		case smChannelClosed:
-			log.Printf("[INFO] ssm tunnel: channel closed by agent")
-			exitErr = io.EOF
+		if err := dc.handleMessage(msg); err != nil {
+			exitErr = err
 			return
-		case smStartPublication, smPausePublication:
-			// Flow-control hints; ignored in this best-effort implementation.
 		}
 	}
+}
+
+// handleMessage processes one agent message. A non-nil error ends the channel.
+func (dc *ssmDataChannel) handleMessage(msg *agentMessage) error {
+	switch msg.MessageType {
+	case smOutputStreamData:
+		switch {
+		case msg.SequenceNumber == dc.expectedSeq:
+			dc.sendAcknowledge(msg)
+			if err := dc.processOutput(msg); err != nil {
+				return err
+			}
+			dc.expectedSeq++
+			// Drain messages that were waiting for this one.
+			for next, ok := dc.incoming[dc.expectedSeq]; ok; next, ok = dc.incoming[dc.expectedSeq] {
+				delete(dc.incoming, dc.expectedSeq)
+				if err := dc.processOutput(next); err != nil {
+					return err
+				}
+				dc.expectedSeq++
+			}
+		case msg.SequenceNumber > dc.expectedSeq:
+			// Ahead of a gap: buffer and acknowledge it. When the buffer is full,
+			// leave it unacknowledged so the agent resends it later.
+			if _, ok := dc.incoming[msg.SequenceNumber]; ok || len(dc.incoming) < dc.incomingCap {
+				dc.incoming[msg.SequenceNumber] = msg
+				dc.sendAcknowledge(msg)
+			}
+		default:
+			// A retransmit of a processed message: our acknowledgement was lost or
+			// late, so acknowledge it again and drop it.
+			dc.sendAcknowledge(msg)
+		}
+	case smAcknowledge:
+		var ack acknowledgeContent
+		if err := json.Unmarshal(msg.Payload, &ack); err != nil {
+			log.Printf("[WARN] ssm tunnel: parsing ack: %v", err)
+			return nil
+		}
+		dc.processAck(ack.AcknowledgedMessageSequenceNumber)
+	case smChannelClosed:
+		log.Printf("[INFO] ssm tunnel: channel closed by agent")
+		return io.EOF
+	case smStartPublication, smPausePublication:
+		// Ignored, as by the session-manager-plugin.
+	}
+	return nil
+}
+
+// processOutput handles one in-order output_stream_data message.
+func (dc *ssmDataChannel) processOutput(msg *agentMessage) error {
+	switch msg.PayloadType {
+	case smPayloadTypeHandshakeRequest:
+		dc.sendHandshakeResponse(msg.Payload)
+	case smPayloadTypeHandshakeComplete:
+		dc.handshakeOnce.Do(func() { close(dc.handshakeDone) })
+	case smPayloadTypeOutput:
+		if _, err := dc.pw.Write(msg.Payload); err != nil {
+			return err
+		}
+	case smPayloadTypeError:
+		log.Printf("[ERROR] ssm tunnel: agent reported error: %s", string(msg.Payload))
+	}
+	return nil
+}
+
+// processAck drops an acknowledged message from the resend buffer and updates
+// the retransmission timeout from its round trip.
+func (dc *ssmDataChannel) processAck(seq int64) {
+	dc.outMu.Lock()
+	defer dc.outMu.Unlock()
+	for e := dc.outgoing.Front(); e != nil; e = e.Next() {
+		pm := e.Value.(*pendingMessage)
+		if pm.seq == seq {
+			dc.updateRTOLocked(time.Since(pm.sentAt))
+			dc.outgoing.Remove(e)
+			return
+		}
+	}
+}
+
+// updateRTOLocked applies the session-manager-plugin's RTT smoothing. The
+// caller holds outMu.
+func (dc *ssmDataChannel) updateRTOLocked(sample time.Duration) {
+	r := float64(sample)
+	dc.rttVar = (1-ssmRTTVGain)*dc.rttVar + ssmRTTVGain*math.Abs(dc.rtt-r)
+	dc.rtt = (1-ssmRTTGain)*dc.rtt + ssmRTTGain*r
+	dc.rto = time.Duration(dc.rtt + math.Max(float64(ssmClockGranularity), 4*dc.rttVar))
+	if dc.rto > ssmMaxRTO {
+		dc.rto = ssmMaxRTO
+	}
+}
+
+// resendLoop resends the oldest unacknowledged message once its timeout
+// passes, and fails the channel when it stays unacknowledged too long.
+func (dc *ssmDataChannel) resendLoop() {
+	ticker := time.NewTicker(dc.resendInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-dc.stop:
+			return
+		case <-dc.dead:
+			return
+		case <-ticker.C:
+		}
+		if err := dc.resendDue(); err != nil {
+			log.Printf("[WARN] ssm tunnel: %v; closing the session", err)
+			_ = dc.close()
+			return
+		}
+	}
+}
+
+func (dc *ssmDataChannel) resendDue() error {
+	dc.outMu.Lock()
+	e := dc.outgoing.Front()
+	if e == nil {
+		dc.outMu.Unlock()
+		return nil
+	}
+	pm := e.Value.(*pendingMessage)
+	if time.Since(pm.sentAt) <= dc.rto {
+		dc.outMu.Unlock()
+		return nil
+	}
+	if pm.attempts >= dc.resendMax {
+		dc.outMu.Unlock()
+		return fmt.Errorf("message %d unacknowledged after %d resends", pm.seq, pm.attempts)
+	}
+	pm.attempts++
+	pm.sentAt = time.Now()
+	raw := pm.raw
+	dc.outMu.Unlock()
+
+	dc.writeMu.Lock()
+	defer dc.writeMu.Unlock()
+	if err := dc.write(raw); err != nil {
+		log.Printf("[DEBUG] ssm tunnel: resending message %d: %v", pm.seq, err)
+	}
+	return nil
 }
 
 // nextInput builds the next input_stream_data message on the shared client
@@ -720,7 +922,16 @@ func (dc *ssmDataChannel) nextInput(payloadType uint32, p []byte) *agentMessage 
 func (dc *ssmDataChannel) sendInput(payloadType uint32, p []byte) error {
 	dc.writeMu.Lock()
 	defer dc.writeMu.Unlock()
-	return dc.ws.WriteMessage(websocket.BinaryMessage, dc.nextInput(payloadType, p).serialize())
+	m := dc.nextInput(payloadType, p)
+	raw := m.serialize()
+	// Track before writing so an ack that arrives at once finds the message.
+	dc.outMu.Lock()
+	if dc.outgoing.Len() >= dc.outgoingCap {
+		dc.outgoing.Remove(dc.outgoing.Front())
+	}
+	dc.outgoing.PushBack(&pendingMessage{seq: m.SequenceNumber, raw: raw, sentAt: time.Now()})
+	dc.outMu.Unlock()
+	return dc.write(raw)
 }
 
 func (dc *ssmDataChannel) sendData(p []byte) error {
@@ -814,7 +1025,7 @@ func (dc *ssmDataChannel) sendHandshakeResponse(reqPayload []byte) {
 func (dc *ssmDataChannel) writeAgentMessage(m *agentMessage) error {
 	dc.writeMu.Lock()
 	defer dc.writeMu.Unlock()
-	return dc.ws.WriteMessage(websocket.BinaryMessage, m.serialize())
+	return dc.write(m.serialize())
 }
 
 // ---- small helpers -------------------------------------------------------
