@@ -57,6 +57,9 @@ type awsSSMBlockModel struct {
 	InstanceID   types.String `tfsdk:"instance_id"`
 	InstanceName types.String `tfsdk:"instance_name"`
 	InstanceTags types.Map    `tfsdk:"instance_tags"`
+	ECSCluster   types.String `tfsdk:"ecs_cluster"`
+	ECSService   types.String `tfsdk:"ecs_service"`
+	ECSContainer types.String `tfsdk:"ecs_container"`
 	LocalPort    types.Int64  `tfsdk:"local_port"`
 }
 
@@ -160,6 +163,9 @@ func (m providerModel) buildTunnel(ctx context.Context, dbHost string, dbPort in
 			InstanceID:   b.InstanceID.ValueString(),
 			InstanceName: b.InstanceName.ValueString(),
 			InstanceTags: tags,
+			ECSCluster:   b.ECSCluster.ValueString(),
+			ECSService:   b.ECSService.ValueString(),
+			ECSContainer: b.ECSContainer.ValueString(),
 			RemoteHost:   dbHost,
 			RemotePort:   dbPort,
 			LocalPort:    int(b.LocalPort.ValueInt64()),

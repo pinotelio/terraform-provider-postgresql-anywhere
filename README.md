@@ -51,7 +51,7 @@ Pick at most one transport block. With none, the provider connects directly.
 |---|---|---|
 | *(none)* | Any publicly reachable PostgreSQL | Direct connection. |
 | `ssh_bastion` | Any private PostgreSQL on AWS, Azure, GCP, or on-prem | Built-in SSH tunnel through a bastion you can reach, no CLI. One hop to the database. |
-| `aws_ssm` | Private AWS RDS | Built-in AWS SSM port-forwarding through a bastion EC2 instance, no CLI. Auth via the AWS default credential chain (OIDC-friendly). The bastion needs no public IP and no inbound port. |
+| `aws_ssm` | Private AWS RDS | Built-in AWS SSM port-forwarding through a bastion EC2 instance or a running ECS task (ECS Exec, so Fargate works), no CLI. Auth via the AWS default credential chain (OIDC-friendly). The bastion or task needs no public IP and no inbound port. |
 | `azure_bastion` | Private Azure PostgreSQL (via a jump VM) | Built-in Azure Bastion tunnel, no CLI. Auth via Azure AD (OIDC-friendly). Experimental, see note below. |
 | `gcp_iap` | Private GCP PostgreSQL (via a jump VM) | Built-in IAP TCP forwarding, no CLI. Auth via Google Application Default Credentials (OIDC-friendly). |
 
@@ -158,6 +158,32 @@ provider "postgresql" {
   }
 }
 ```
+
+### AWS SSM through an ECS task (Fargate, no bastion)
+
+```hcl
+# Tunnels through a running task of the service. The service needs
+# enable_execute_command = true and a task network path to the database.
+# Permissions: ecs:ListTasks, ecs:DescribeTasks, and ssm:StartSession on the
+# cluster's task ARNs.
+provider "postgresql" {
+  host     = "mydb.abc123.eu-west-1.rds.amazonaws.com"
+  port     = 5432
+  username = "terraform"
+  password = var.db_password        # as sensitive variables
+  sslmode  = "require"
+
+  aws_ssm {
+    region      = "eu-west-1"
+    ecs_cluster = "app"
+    ecs_service = "api"
+    # ecs_container = "api"           # defaults to the first running container with ECS Exec
+  }
+}
+```
+
+If the task is replaced (deploy, scale-in), the next connection rediscovers a
+running task.
 
 ### SSH bastion with key auth (any cloud or on-prem)
 

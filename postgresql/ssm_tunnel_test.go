@@ -12,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 )
 
 // TestSSMDataSequencing locks in the data-channel sequencing: the port-forwarding
@@ -295,5 +297,76 @@ func TestDiscoverBastionIDs(t *testing.T) {
 	}
 	if _, err := discoverBastionIDs(ctx, &fakeEC2{ids: []string{"i-a"}}, SSMTunnelConfig{}); err == nil {
 		t.Fatal("want an error without discovery filters")
+	}
+}
+
+type fakeECS struct{ tasks []ecstypes.Task }
+
+func (f *fakeECS) ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error) {
+	var arns []string
+	for _, t := range f.tasks {
+		arns = append(arns, aws.ToString(t.TaskArn))
+	}
+	return &ecs.ListTasksOutput{TaskArns: arns}, nil
+}
+
+func (f *fakeECS) DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error) {
+	return &ecs.DescribeTasksOutput{Tasks: f.tasks}, nil
+}
+
+func ecsTask(id, status string, containers ...ecstypes.Container) ecstypes.Task {
+	return ecstypes.Task{
+		TaskArn:    aws.String("arn:aws:ecs:eu-west-1:111111111111:task/app/" + id),
+		LastStatus: aws.String(status),
+		Containers: containers,
+	}
+}
+
+func ecsContainer(name, runtimeID, agentStatus string) ecstypes.Container {
+	c := ecstypes.Container{Name: aws.String(name), LastStatus: aws.String("RUNNING"), RuntimeId: aws.String(runtimeID)}
+	if agentStatus != "" {
+		c.ManagedAgents = []ecstypes.ManagedAgent{{Name: ecstypes.ManagedAgentNameExecuteCommandAgent, LastStatus: aws.String(agentStatus)}}
+	}
+	return c
+}
+
+func TestDiscoverECSTargets(t *testing.T) {
+	ctx := context.Background()
+	cfg := SSMTunnelConfig{ECSCluster: "arn:aws:ecs:eu-west-1:111111111111:cluster/app", ECSService: "api"}
+	f := &fakeECS{tasks: []ecstypes.Task{
+		ecsTask("t1", "RUNNING", ecsContainer("sidecar", "t1-0", ""), ecsContainer("api", "t1-1", "RUNNING")),
+		ecsTask("t2", "PROVISIONING", ecsContainer("api", "t2-1", "RUNNING")),
+		ecsTask("t3", "RUNNING", ecsContainer("api", "t3-1", "PENDING")),
+	}}
+
+	got, err := discoverECSTargets(ctx, f, cfg)
+	if err != nil || len(got) != 1 || got[0] != "ecs:app_t1_t1-1" {
+		t.Fatalf("got %v, %v; want [ecs:app_t1_t1-1]", got, err)
+	}
+
+	cfg.ECSContainer = "sidecar"
+	if _, err := discoverECSTargets(ctx, f, cfg); err == nil {
+		t.Fatal("want an error when the named container has no ECS Exec agent")
+	}
+	if _, err := discoverECSTargets(ctx, &fakeECS{}, cfg); err == nil {
+		t.Fatal("want an error when the service has no running task")
+	}
+}
+
+func TestValidateTarget(t *testing.T) {
+	cases := []struct {
+		cfg     SSMTunnelConfig
+		wantErr bool
+	}{
+		{SSMTunnelConfig{InstanceName: "bastion"}, false},
+		{SSMTunnelConfig{ECSCluster: "app", ECSService: "api"}, false},
+		{SSMTunnelConfig{ECSCluster: "app"}, true},
+		{SSMTunnelConfig{ECSService: "api", ECSContainer: "api"}, true},
+		{SSMTunnelConfig{InstanceID: "i-a", ECSCluster: "app", ECSService: "api"}, true},
+	}
+	for _, c := range cases {
+		if err := c.cfg.validateTarget(); (err != nil) != c.wantErr {
+			t.Errorf("validateTarget(%+v) = %v, wantErr %v", c.cfg, err, c.wantErr)
+		}
 	}
 }
