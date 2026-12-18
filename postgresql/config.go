@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -376,7 +377,15 @@ func fingerprintCapabilities(db *sql.DB) (*semver.Version, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error PostgreSQL version: %w", err)
 	}
+	return parseServerVersion(pgVersion)
+}
 
+// serverVersionNumber matches the leading numeric part of a version, dropping
+// vendor suffixes such as "13.23-rds.20260224" or "16.4 (Debian 16.4-1)".
+var serverVersionNumber = regexp.MustCompile(`^\d+(\.\d+){0,2}`)
+
+// parseServerVersion parses the output of SELECT VERSION().
+func parseServerVersion(pgVersion string) (*semver.Version, error) {
 	// PostgreSQL 9.2.21 on x86_64-apple-darwin16.5.0, compiled by Apple LLVM version 8.1.0 (clang-802.0.42), 64-bit
 	// PostgreSQL 9.6.7, compiled by Visual C++ build 1800, 64-bit
 	fields := strings.FieldsFunc(pgVersion, func(c rune) bool {
@@ -386,7 +395,11 @@ func fingerprintCapabilities(db *sql.DB) (*semver.Version, error) {
 		return nil, fmt.Errorf("error determining the server version: %q", pgVersion)
 	}
 
-	version, err := semver.ParseTolerant(fields[1])
+	number := serverVersionNumber.FindString(fields[1])
+	if number == "" {
+		return nil, fmt.Errorf("error determining the server version: %q", pgVersion)
+	}
+	version, err := semver.ParseTolerant(number)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing version: %w", err)
 	}

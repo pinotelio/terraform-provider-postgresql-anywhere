@@ -69,3 +69,24 @@ func TestConfigConnStr(t *testing.T) {
 
 	}
 }
+
+func TestParseServerVersion(t *testing.T) {
+	cases := map[string]string{
+		"PostgreSQL 9.2.21 on x86_64-apple-darwin16.5.0, compiled by Apple LLVM version 8.1.0, 64-bit": "9.2.21",
+		"PostgreSQL 9.6.7, compiled by Visual C++ build 1800, 64-bit":                                  "9.6.7",
+		"PostgreSQL 16.4 (Debian 16.4-1.pgdg120+2) on x86_64-pc-linux-gnu":                             "16.4.0",
+		"PostgreSQL 13.23-rds.20260224 on x86_64-pc-linux-gnu, compiled by gcc, 64-bit":                "13.23.0",
+		"PostgreSQL 17beta1 on x86_64-pc-linux-gnu":                                                    "17.0.0",
+	}
+	for in, want := range cases {
+		got, err := parseServerVersion(in)
+		if err != nil || got.String() != want {
+			t.Errorf("parseServerVersion(%q) = %v, %v; want %s", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"PostgreSQL", "PostgreSQL devel on x86_64"} {
+		if _, err := parseServerVersion(in); err == nil {
+			t.Errorf("parseServerVersion(%q): want an error", in)
+		}
+	}
+}
