@@ -5,7 +5,7 @@ package postgresql
 // This lets the provider reach a PostgreSQL endpoint (typically a private AWS
 // RDS instance) that is only reachable from inside a VPC, by opening an AWS
 // Systems Manager (SSM) "port forwarding to remote host" session through a
-// bastion EC2 instance. The tunnel runs inside the provider process and is tied
+// bastion EC2 instance or a running ECS task with ECS Exec enabled. The tunnel runs inside the provider process and is tied
 // to the connection lifecycle, so it does not require the external
 // session-manager-plugin binary on the Terraform runner.
 //
@@ -13,8 +13,9 @@ package postgresql
 //
 //   1. Resolve AWS credentials (profile, assumed role, or the default chain,
 //      which covers OIDC web-identity).
-//   2. Discover the bastion EC2 instance id (explicit id, Name tag, or an
-//      arbitrary tag map) via the EC2 API.
+//   2. Discover the session target: an EC2 instance (explicit id, Name tag, or
+//      an arbitrary tag map) via the EC2 API, or a running task of an ECS
+//      service via the ECS API (target ecs:<cluster>_<task id>_<runtime id>).
 //   3. Open a local TCP listener; the provider connects to 127.0.0.1:<localPort>
 //      instead of the real RDS endpoint.
 //   4. For every accepted local connection, call ssm:StartSession with the
@@ -47,6 +48,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/gorilla/websocket"
@@ -64,6 +67,9 @@ type SSMTunnelConfig struct {
 	InstanceID   string            // explicit bastion instance id (takes precedence)
 	InstanceName string            // shortcut for tag:Name discovery
 	InstanceTags map[string]string // arbitrary tag=value discovery filters
+	ECSCluster   string            // ECS cluster name or ARN (with ECSService)
+	ECSService   string            // ECS service whose running tasks are the targets
+	ECSContainer string            // container to exec into; empty => first running one
 	RemoteHost   string            // the real RDS endpoint to forward to
 	RemotePort   int               // the real RDS port to forward to
 	LocalPort    int               // local port to listen on (0 => OS-chosen)
@@ -76,9 +82,9 @@ type SSMTunnelConfig struct {
 // corrupt) their own SSM session.
 type SSMTunnel struct {
 	cfg        SSMTunnelConfig
-	instanceID string
+	instanceID string // SSM session target: an instance id or ecs:<cluster>_<task>_<runtime>
 	ssmClient  *ssm.Client
-	ec2Client  ec2DescribeInstancesAPI // nil when the bastion id is explicit
+	discover   func(context.Context) ([]string, error) // nil when the instance id is explicit
 	listener   net.Listener
 	localHost  string
 	localPort  int
@@ -122,7 +128,8 @@ var (
 )
 
 func (c *SSMTunnelConfig) registryKey() string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d", c.Region, c.InstanceID, c.InstanceName, c.RemoteHost, c.RemotePort)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%d", c.Region, c.InstanceID, c.InstanceName,
+		c.ECSCluster, c.ECSService, c.ECSContainer, c.RemoteHost, c.RemotePort)
 }
 
 // GetOrStartSSMTunnel returns an existing tunnel for the given config or starts
@@ -155,20 +162,36 @@ func startSSMTunnel(ctx context.Context, cfg SSMTunnelConfig) (*SSMTunnel, error
 		cfg.RemotePort = 5432
 	}
 
+	if err := cfg.validateTarget(); err != nil {
+		return nil, fmt.Errorf("ssm tunnel: %w", err)
+	}
+
 	awscfg, err := loadSSMAWSConfig(ctx, cfg.Region, cfg.Profile, cfg.RoleARN, cfg.AccessKey, cfg.SecretKey, cfg.SessionToken)
 	if err != nil {
 		return nil, fmt.Errorf("ssm tunnel: loading AWS config: %w", err)
 	}
 
-	var ec2Client ec2DescribeInstancesAPI
+	var discover func(context.Context) ([]string, error)
+	switch {
+	case cfg.ECSService != "":
+		ecsClient := ecs.NewFromConfig(awscfg)
+		discover = func(ctx context.Context) ([]string, error) { return discoverECSTargets(ctx, ecsClient, cfg) }
+	case cfg.InstanceID == "":
+		ec2Client := ec2.NewFromConfig(awscfg)
+		discover = func(ctx context.Context) ([]string, error) { return discoverBastionIDs(ctx, ec2Client, cfg) }
+	}
+
 	instanceID := cfg.InstanceID
-	if instanceID == "" {
-		ec2Client = ec2.NewFromConfig(awscfg)
-		instanceID, err = discoverBastion(ctx, ec2Client, cfg)
+	if discover != nil {
+		ids, err := discover(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("ssm tunnel: discovering bastion: %w", err)
+			return nil, fmt.Errorf("ssm tunnel: discovering target: %w", err)
 		}
-		log.Printf("[INFO] ssm tunnel: discovered bastion instance %s", instanceID)
+		if len(ids) > 1 {
+			log.Printf("[WARN] ssm tunnel: %d targets matched, using %s", len(ids), ids[0])
+		}
+		instanceID = ids[0]
+		log.Printf("[INFO] ssm tunnel: discovered target %s", instanceID)
 	}
 
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", cfg.LocalPort))
@@ -181,7 +204,7 @@ func startSSMTunnel(ctx context.Context, cfg SSMTunnelConfig) (*SSMTunnel, error
 		cfg:        cfg,
 		instanceID: instanceID,
 		ssmClient:  ssm.NewFromConfig(awscfg),
-		ec2Client:  ec2Client,
+		discover:   discover,
 		listener:   listener,
 		localHost:  "127.0.0.1",
 		localPort:  addr.Port,
@@ -263,12 +286,12 @@ func (t *SSMTunnel) establishLocked() error {
 	t.teardownLocked()
 
 	ctx := context.Background()
-	if t.connected && t.ec2Client != nil {
-		// The bastion may have been replaced since the last session.
-		if ids, err := discoverBastionIDs(ctx, t.ec2Client, t.cfg); err != nil {
-			log.Printf("[WARN] ssm tunnel: rediscovering bastion: %v", err)
+	if t.connected && t.discover != nil {
+		// The instance or task may have been replaced since the last session.
+		if ids, err := t.discover(ctx); err != nil {
+			log.Printf("[WARN] ssm tunnel: rediscovering target: %v", err)
 		} else if id := pickBastion(ids, t.instanceID); id != t.instanceID {
-			log.Printf("[INFO] ssm tunnel: bastion changed from %s to %s", t.instanceID, id)
+			log.Printf("[INFO] ssm tunnel: target changed from %s to %s", t.instanceID, id)
 			t.instanceID = id
 		}
 	}
@@ -383,17 +406,84 @@ type ec2DescribeInstancesAPI interface {
 	DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 }
 
-// discoverBastion finds a running EC2 instance matching the configured
-// Name / tag filters, using the first when several match.
-func discoverBastion(ctx context.Context, client ec2DescribeInstancesAPI, cfg SSMTunnelConfig) (string, error) {
-	ids, err := discoverBastionIDs(ctx, client, cfg)
+// validateTarget checks that exactly one kind of session target is configured.
+func (c *SSMTunnelConfig) validateTarget() error {
+	ec2Set := c.InstanceID != "" || c.InstanceName != "" || len(c.InstanceTags) > 0
+	ecsSet := c.ECSCluster != "" || c.ECSService != "" || c.ECSContainer != ""
+	switch {
+	case ec2Set && ecsSet:
+		return fmt.Errorf("set either instance_id/instance_name/instance_tags or ecs_cluster/ecs_service, not both")
+	case ecsSet && (c.ECSCluster == "" || c.ECSService == ""):
+		return fmt.Errorf("ecs_cluster and ecs_service must be set together")
+	}
+	return nil
+}
+
+type ecsTasksAPI interface {
+	ListTasks(context.Context, *ecs.ListTasksInput, ...func(*ecs.Options)) (*ecs.ListTasksOutput, error)
+	DescribeTasks(context.Context, *ecs.DescribeTasksInput, ...func(*ecs.Options)) (*ecs.DescribeTasksOutput, error)
+}
+
+// discoverECSTargets lists the SSM targets (ecs:<cluster>_<task id>_<runtime id>)
+// of the service's running tasks whose container has a running ECS Exec agent.
+func discoverECSTargets(ctx context.Context, client ecsTasksAPI, cfg SSMTunnelConfig) ([]string, error) {
+	list, err := client.ListTasks(ctx, &ecs.ListTasksInput{
+		Cluster:       aws.String(cfg.ECSCluster),
+		ServiceName:   aws.String(cfg.ECSService),
+		DesiredStatus: ecstypes.DesiredStatusRunning,
+	})
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("ListTasks: %w", err)
 	}
-	if len(ids) > 1 {
-		log.Printf("[WARN] ssm tunnel: %d instances matched discovery filters, using %s", len(ids), ids[0])
+	if len(list.TaskArns) == 0 {
+		return nil, fmt.Errorf("no running task in service %s", cfg.ECSService)
 	}
-	return ids[0], nil
+	desc, err := client.DescribeTasks(ctx, &ecs.DescribeTasksInput{
+		Cluster: aws.String(cfg.ECSCluster),
+		Tasks:   list.TaskArns,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("DescribeTasks: %w", err)
+	}
+
+	cluster := arnName(cfg.ECSCluster)
+	var targets []string
+	for _, task := range desc.Tasks {
+		if aws.ToString(task.LastStatus) != "RUNNING" {
+			continue
+		}
+		if c := execContainer(task.Containers, cfg.ECSContainer); c != nil {
+			targets = append(targets, fmt.Sprintf("ecs:%s_%s_%s", cluster, arnName(aws.ToString(task.TaskArn)), aws.ToString(c.RuntimeId)))
+		}
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no running task in service %s has a container with a running ECS Exec agent (is enable_execute_command on?)", cfg.ECSService)
+	}
+	return targets, nil
+}
+
+// execContainer returns the named container (or the first one) if it is running
+// with a running ECS Exec agent, else nil.
+func execContainer(containers []ecstypes.Container, name string) *ecstypes.Container {
+	for i, c := range containers {
+		if name != "" && aws.ToString(c.Name) != name {
+			continue
+		}
+		if aws.ToString(c.LastStatus) != "RUNNING" || aws.ToString(c.RuntimeId) == "" {
+			continue
+		}
+		for _, a := range c.ManagedAgents {
+			if a.Name == ecstypes.ManagedAgentNameExecuteCommandAgent && aws.ToString(a.LastStatus) == "RUNNING" {
+				return &containers[i]
+			}
+		}
+	}
+	return nil
+}
+
+// arnName returns the last path segment of an ARN, or s itself if it has none.
+func arnName(s string) string {
+	return s[strings.LastIndex(s, "/")+1:]
 }
 
 // discoverBastionIDs lists the running instances matching the discovery filters.
@@ -414,7 +504,7 @@ func discoverBastionIDs(ctx context.Context, client ec2DescribeInstancesAPI, cfg
 		})
 	}
 	if len(filters) == 1 {
-		return nil, fmt.Errorf("no discovery filter set: provide aws_ssm_instance_id, aws_ssm_instance_name, or aws_ssm_instance_tags")
+		return nil, fmt.Errorf("no target set: provide instance_id, instance_name, instance_tags, or ecs_cluster with ecs_service")
 	}
 
 	out, err := client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{Filters: filters})
